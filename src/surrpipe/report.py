@@ -10,10 +10,10 @@ Contract
 ``build(answers, truth=None, metrics=None) -> dict``
     ``truth`` maps a probe id to ``(total, head)``.  ``matched`` counts the
     answers that match it exactly and ``match_share`` is that count divided by
-    the number of answers (``0.0`` when nothing was answered).
+    the number of answers carrying a truth (``0.0`` when there are none).
     ``dropped_by_reason`` is the refusal breakdown by reason code.  ``digest``
-    covers the answers in identifier order, so two passes over the same answers
-    agree however the probes arrived.
+    covers the answers in ``(rid, total, head)`` order, so two passes over the
+    same answers agree however the probes arrived.
 """
 
 from __future__ import annotations
@@ -48,15 +48,42 @@ def _ratio(numerator, denominator):
     return float(numerator) / float(denominator) if denominator else 0.0
 
 
+def _score(answers, truth):
+    matched = 0
+    seen = 0
+    for item in answers:
+        wanted = truth.get(item.get("rid"))
+        if wanted is None:
+            continue
+        seen += 1
+        if (int(item.get("total", 0)) == int(wanted[0])
+                and list(item.get("head") or ()) == list(wanted[1])):
+            matched += 1
+    return matched, seen
+
+
+def _digest(answers):
+    lines = []
+    for item in answers:
+        head = ",".join(str(rid) for rid in item.get("head") or ())
+        lines.append("%s\t%d\t%s" % (item.get("rid"), int(item.get("total", 0)), head))
+    lines.sort()
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 def build(answers, truth=None, metrics=None):
     """Build the operational summary for ``answers``."""
     metrics = metrics or {}
-    return {
-        ANSWERED: len(answers),
-        WARM: int(metrics.get("cache_hits", 0)),
-        COLD: int(metrics.get("cache_misses", 0)),
-        DIGEST: "",
-        BYTES: 0,
-    }
-
-
+    answers = list(answers or ())
+    matched, seen = _score(answers, truth or {})
+    summary = {}
+    for name, counter in COUNTER_MAP.items():
+        summary[name] = int(metrics.get(counter, 0))
+    summary[ANSWERED] = len(answers)
+    summary[MATCHED] = matched
+    summary[SHARE] = _ratio(matched, seen)
+    summary[REASONS] = dict(metrics.get("reason_counts") or {})
+    summary[KEYS_FIELD] = int(metrics.get("keys", 0))
+    summary[DIGEST] = _digest(answers)
+    summary[BYTES] = int(metrics.get("bytes", 0))
+    return summary

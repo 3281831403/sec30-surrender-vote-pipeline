@@ -11,8 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from corpus import (broken_rows, cell_count, exact_answers, make_stream,
-                    quality)  # noqa: E402
+from corpus import (broken_requests, broken_rows, cell_count, exact_answers,
+                    make_stream, quality)  # noqa: E402
 
 import surrpipe  # noqa: E402
 from surrpipe import report as report_module  # noqa: E402
@@ -98,3 +98,58 @@ def test_summary_complete_and_order_free():
     first = {hit["rid"]: (int(hit["total"]), tuple(hit["head"])) for hit in forward["answers"]}
     second = {hit["rid"]: (int(hit["total"]), tuple(hit["head"])) for hit in backward["answers"]}
     assert first == second, "probe order changed the answers"
+
+
+def test_refusals_are_isolated():
+    feed, probes = make_stream(SEED + 65, ROWS, PROBES)
+    wanted = exact_answers(feed, probes)
+    pipe = surrpipe.Pipeline()
+    pipe.ingest(feed)
+    pipe.query(probes)
+    before = pipe.snapshot()
+    result = pipe.ingest(broken_rows(60))
+    assert result == {"accepted": 0, "rejected": 60}
+    assert pipe.snapshot() == before, "refused rows changed the stored state"
+    summary = pipe.report(wanted)
+    assert summary[report_module.DISCARDED] == 60
+    assert summary[report_module.KEPT] == len(feed)
+    assert sum(summary[report_module.REASONS].values()) == 60
+    clean = {hit["rid"]: hit for hit in pipe.query(probes)}
+    mixed = pipe.query(probes[:40] + broken_requests(24) + probes[40:])
+    assert len(mixed) == len(probes)
+    assert all(clean[hit["rid"]] == hit for hit in mixed)
+
+
+def test_duplicates_and_cache_capacity():
+    feed, _ = make_stream(SEED + 78, ROWS, PROBES)
+    pipe = surrpipe.Pipeline()
+    first = pipe.ingest(feed[:100])
+    second = pipe.ingest(feed[90:110])
+    assert first == {"accepted": 100, "rejected": 0}
+    assert second == {"accepted": 10, "rejected": 10}
+    assert pipe.metrics()["accepted"] == 110
+
+    empty = surrpipe.cache.Cache(pipe.index, 0)
+    empty.store("matchup", "opening", {"n": 1, "top": ["sv00000"]})
+    assert empty.entries() == []
+
+    latest = surrpipe.cache.Cache(pipe.index, 1)
+    latest.store("matchup", "opening", {"n": 1, "top": ["sv00000"]})
+    latest.store("side", "blue", {"n": 2, "top": ["sv00001"]})
+    assert latest.entries() == [("side", "blue", 2, ["sv00001"])]
+
+
+def test_encoding_round_trip():
+    feed, probes = make_stream(SEED + 91, ROWS, PROBES)
+    pipe = surrpipe.Pipeline()
+    pipe.ingest(feed)
+    pipe.query(probes)
+    raw = pipe.index.dump()
+    restored = surrpipe.index.Index.load(raw)
+    assert restored.keys() == pipe.index.keys()
+    assert restored.dump() == raw
+    for kind, value in pipe.index.keys():
+        assert restored.examine(kind, value) == pipe.index.examine(kind, value)
+    cache_raw = pipe.cache.dump()
+    rebuilt = surrpipe.cache.Cache.load(cache_raw, restored)
+    assert rebuilt.entries() == pipe.cache.entries()
